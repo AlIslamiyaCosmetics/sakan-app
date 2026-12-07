@@ -252,7 +252,7 @@
           <select id="me-select" aria-label="اختار اسمك"></select>
         </div>
       </div>
-      <div class="conn-banner" id="conn-banner">الاتصال بقاعدة البيانات انقطع — أي تعديل دلوقتي ممكن ميتحفظش. بنحاول نرجّع الاتصال لوحده.</div>
+      <div class="conn-banner" id="conn-banner"></div>
 
       <nav class="nav" aria-label="أقسام الموقع">
         <a href="#dinner">🍽️ عشاء النهاردة</a>
@@ -351,8 +351,44 @@
     <div class="loading" id="loading">بيفتح الموقع…</div>
     <div id="toast" role="status"></div>
 
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+    <script>
+    /* ============ تحميل مكتبات Firebase: مصدر أساسي ومصدر بديل ============ */
+    (function () {
+      var V = '10.12.2';
+      var BASES = [
+        'https://www.gstatic.com/firebasejs/' + V + '/',
+        'https://cdn.jsdelivr.net/npm/firebase@' + V + '/'
+      ];
+      function loadFile(file, i) {
+        return new Promise(function (resolve, reject) {
+          if (i >= BASES.length) { reject(new Error('مش قادرين نحمّل ' + file)); return; }
+          var s = document.createElement('script');
+          var settled = false;
+          var timer = setTimeout(giveUp, 8000);
+          function giveUp() {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            s.onload = s.onerror = null;
+            if (s.parentNode) s.parentNode.removeChild(s);
+            loadFile(file, i + 1).then(resolve, reject);
+          }
+          s.onload = function () {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          s.onerror = giveUp;
+          s.src = BASES[i] + file;
+          document.head.appendChild(s);
+        });
+      }
+      window.__sdkReady = loadFile('firebase-app-compat.js', 0).then(function () {
+        return loadFile('firebase-firestore-compat.js', 0);
+      });
+    })();
+    </script>
     <script>
     'use strict';
 
@@ -368,7 +404,7 @@
     window.addEventListener('error', function (e) {
       if (!booted) showFatal();
     });
-    setTimeout(function () { if (!booted) showFatal(); }, 12000);
+    setTimeout(function () { if (!booted) showFatal(); }, 30000);
 
     /* ================= guarded storage ================= */
     var store = {
@@ -441,6 +477,7 @@
     /* ================= rendering ================= */
     function renderIdentity() {
       var sel = $('me-select');
+      if (!loaded.members) { sel.innerHTML = '<option value="">— بنحمّل الأسماء… —</option>'; return; }
       var names = memberNames();
       var html = '<option value="">— اختار اسمك —</option>' + names.map(function (n) {
         return '<option value="' + esc(n) + '"' + (n === me ? ' selected' : '') + '>' + esc(n) + '</option>';
@@ -451,6 +488,7 @@
 
     function renderMembers() {
       var box = $('member-list');
+      if (!loaded.members) { box.innerHTML = '<p class="empty">بنحمّل أسماء الأعضاء…</p>'; return; }
       if (!state.members.length) {
         box.innerHTML = '<p class="empty">لسه مفيش أعضاء — ضيف أسماء اللي ساكنين معاك عشان تبدأوا.</p>';
         return;
@@ -472,6 +510,7 @@
 
     function renderDinner() {
       var list = $('dish-list');
+      if (!loaded.options || !loaded.votes) { list.innerHTML = '<p class="empty">بنحمّل اقتراحات العشاء…</p>'; return; }
       if (!state.options.length) {
         list.innerHTML = '<p class="empty">مفيش اقتراحات لسه — اقترح أول أكلة لعشاء النهاردة.</p>';
         return;
@@ -542,6 +581,13 @@
           (splitSel[n] ? '✓ ' : '') + esc(n) + '</button>';
       }).join('') : '<span class="empty" style="margin:0">لسه مفيش أعضاء.</span>';
 
+      if (!loaded.expenses || !loaded.shares || !loaded.members) {
+        $('balances').innerHTML = '<p class="empty">بنحمّل الحساب…</p>';
+        $('settlements').innerHTML = '';
+        $('expense-list').innerHTML = '';
+        return;
+      }
+
       /* --- balances --- */
       var balBox = $('balances');
       var net = computeBalances();
@@ -608,6 +654,7 @@
 
     function renderShopping() {
       var list = $('shop-list');
+      if (!loaded.shopping) { list.innerHTML = '<p class="empty">بنحمّل القايمة…</p>'; return; }
       if (!state.shopping.length) {
         list.innerHTML = '<p class="empty">القايمة فاضية — مش ناقصنا حاجة. 🎉</p>';
         return;
@@ -638,6 +685,7 @@
       if (!dateIn.value) dateIn.value = todayISO();
 
       var list = $('chore-list');
+      if (!loaded.chores) { list.innerHTML = '<p class="empty">بنحمّل المهام…</p>'; return; }
       if (!state.chores.length) {
         list.innerHTML = '<p class="empty">مفيش مهام — السكن نضيف ومرتاح. 😌</p>';
         return;
@@ -668,7 +716,34 @@
 
     /* ================= app ================= */
     var db = null;
+    var loaded = {};          // كل مجموعة بيانات: true بعد ما أول قراءة توصل من السيرفر
+    var unsubs = [];
+    var online = false;
+    var watchdogTimer = null;
+    var reconnectTimer = null;
+    var reconnectTries = 0;
+    var fallbackBusy = false;
+    var BANNER_TEXT = 'مش قادرين نوصل لداتا السكن دلوقتي. أي تعديل دلوقتي ممكن ميوصلش لحد ما الاتصال يرجع.';
+
     function col(name) { return db.collection(name); }
+    function setConn(cls, txt) {
+      $('conn').className = 'conn ' + (cls || '');
+      $('conn-txt').textContent = txt;
+    }
+    function showBanner() {
+      var b = $('conn-banner');
+      b.innerHTML = BANNER_TEXT + ' <button type="button" class="btn small" id="conn-retry">حاول تاني</button>';
+      b.classList.add('show');
+    }
+    function hideBanner() { $('conn-banner').classList.remove('show'); }
+    function markOnline() {
+      online = true;
+      reconnectTries = 0;
+      clearTimeout(reconnectTimer);
+      clearTimeout(watchdogTimer);
+      setConn('ok', 'متصل — التعديلات بتوصل للكل لحظياً');
+      hideBanner();
+    }
 
     function init() {
       if (typeof firebase === 'undefined' || !firebase.initializeApp) {
@@ -688,47 +763,111 @@
       try { db.enablePersistence({ synchronizeTabs: true }).catch(function () {}); } catch (e) {}
 
       booted = true;
+      $('fatal').classList.remove('show');
       $('loading').style.display = 'none';
       $('app').hidden = false;
       renderAll();
       bindEvents();
 
-      var firstSnap = true;
-      function onErr(err) {
-        console.error(err);
-        var c = $('conn');
-        c.className = 'conn bad';
-        $('conn-txt').textContent = 'في مشكلة في الاتصال';
-        $('conn-banner').classList.add('show');
+      listenAll();
+      armWatchdog(9000);
+    }
+
+    var WATCHES = [
+      ['members', 'members'],
+      ['dinner_options', 'options'],
+      ['dinner_votes', 'votes'],
+      ['expenses', 'expenses'],
+      ['expense_shares', 'shares'],
+      ['shopping_items', 'shopping'],
+      ['chores', 'chores']
+    ];
+
+    function docsOf(snap) {
+      return snap.docs.map(function (d) { var o = d.data(); o.id = d.id; return o; });
+    }
+
+    function applyDocs(key, docs) {
+      state[key] = docs;
+      if (key === 'members') {
+        membersLoaded = true;
+        state[key].sort(sortDocs);
+        state[key].forEach(function (m) { delete pendingMembers[m.name]; });
       }
-      function watch(name, key) {
-        col(name).onSnapshot(function (snap) {
-          state[key] = snap.docs.map(function (d) {
-            var o = d.data(); o.id = d.id; return o;
-          });
-          if (key === 'members') {
-            membersLoaded = true;
-            state[key].sort(sortDocs);
-            state[key].forEach(function (m) { delete pendingMembers[m.name]; });
-          }
-          if (key === 'options' || key === 'votes') state[key].sort(sortDocs);
-          if (firstSnap) {
-            firstSnap = false;
-            var c = $('conn');
-            c.className = 'conn ok';
-            $('conn-txt').textContent = 'متصل — التعديلات بتوصل للكل لحظياً';
-            $('conn-banner').classList.remove('show');
-          }
-          renderAll();
-        }, onErr);
-      }
-      watch('members', 'members');
-      watch('dinner_options', 'options');
-      watch('dinner_votes', 'votes');
-      watch('expenses', 'expenses');
-      watch('expense_shares', 'shares');
-      watch('shopping_items', 'shopping');
-      watch('chores', 'chores');
+      if (key === 'options' || key === 'votes') state[key].sort(sortDocs);
+      loaded[key] = true;
+      renderAll();
+    }
+
+    function onErr(err) {
+      console.error(err);
+      setConn('bad', 'في مشكلة في الاتصال');
+      showBanner();
+      if (reconnectTries < 2) scheduleReconnect(6000);
+    }
+
+    function listenAll() {
+      unsubs.forEach(function (u) { try { u(); } catch (e) {} });
+      unsubs = [];
+      WATCHES.forEach(function (w) {
+        unsubs.push(col(w[0]).onSnapshot(function (snap) {
+          markOnline();
+          applyDocs(w[1], docsOf(snap));
+        }, onErr));
+      });
+    }
+
+    /* لو اللايف مش بيوصل، بنقرأ الداتا قراءة مباشرة عشان تبان بدل ما تفضل فاضية */
+    function readOnce() {
+      if (fallbackBusy || !db) return;
+      fallbackBusy = true;
+      var jobs = WATCHES.map(function (w) {
+        return col(w[0]).get({ source: 'server' }).then(function (snap) {
+          applyDocs(w[1], docsOf(snap));
+          return true;
+        }).catch(function (e) { console.error('read ' + w[0], e); return false; });
+      });
+      Promise.all(jobs).then(function (res) {
+        fallbackBusy = false;
+        var got = res.filter(function (x) { return x; }).length;
+        if (got) {
+          clearTimeout(watchdogTimer);
+          if (!online) setConn('ok', 'الداتا ظاهرة. التحديث اللحظي لسه بيحاول يوصل');
+          hideBanner();
+        } else {
+          setConn('bad', 'مش قادرين نوصل للداتا');
+          showBanner();
+          if (reconnectTries < 2) scheduleReconnect(6000);
+        }
+      });
+    }
+
+    function armWatchdog(ms) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = setTimeout(function () {
+        if (online) return;
+        readOnce();
+      }, ms || 9000);
+    }
+
+    function scheduleReconnect(ms) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(reconnect, ms || 6000);
+    }
+
+    function reconnect() {
+      if (!db) return;
+      reconnectTries++;
+      online = false;
+      clearTimeout(watchdogTimer);
+      setConn('', 'بيتصل…');
+      hideBanner();
+      try { db.disableNetwork().catch(function () {}); } catch (e) {}
+      setTimeout(function () {
+        try { db.enableNetwork().catch(function () {}); } catch (e) {}
+        listenAll();
+        armWatchdog(9000);
+      }, 500);
     }
 
     function bindEvents() {
@@ -832,6 +971,7 @@
       /* delegated clicks */
       document.addEventListener('click', function (ev) {
         var t = ev.target;
+        if (t && t.id === 'conn-retry') { reconnectTries = 0; reconnect(); return; }
         function closest(sel) { return t.closest ? t.closest(sel) : null; }
         var el;
 
@@ -901,8 +1041,17 @@
       });
     }
 
-    try { init(); }
-    catch (e) { console.error(e); showFatal(); }
+    function boot() {
+      if (typeof firebase === 'undefined' || !firebase.initializeApp) {
+        showFatal('ملفات الاتصال بقاعدة البيانات ماتحملتش. جرّب تحديث الصفحة، ولو المشكلة فضلت اتأكد من النت.');
+        return;
+      }
+      try { init(); }
+      catch (e) { console.error(e); showFatal(); }
+    }
+    (window.__sdkReady || Promise.reject(new Error('sdk')))
+      .then(boot)
+      .catch(function (e) { console.error(e); showFatal('ملفات الاتصال بقاعدة البيانات ماتحملتش. يمكن النت قطع، جرّب تحديث الصفحة.'); });
     </script>
   </body>
 </html>
